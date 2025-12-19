@@ -1,0 +1,1256 @@
+#include <iostream>
+#include <vector>
+#include <thread>
+#include <atomic>
+#include <alsa/asoundlib.h>
+#include <csignal>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <condition_variable>
+#include <fcntl.h>
+#include <termios.h>
+#include <unistd.h>
+#include <linux/serial.h>
+#include <sys/ioctl.h>
+#include <cstdio>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <ncurses.h>
+#include <cmath>
+#include <complex>
+
+#define ZMQ_SOURCE 1
+#define ZMQ_IF_OUT 1
+
+
+#define PCM_DEVICE "pulse_monitor"
+#define RATE 48000
+#define CHANNELS 1
+#define MS_PER_BLOCK 40
+#define FRAMES_PER_BLOCK (RATE * MS_PER_BLOCK / 1000) // 40ms -> 1920帧
+#define BUFFER_BLOCKS 16                              // 环形缓冲块数
+#define TTYNAME "/dev/ttyUSB0"
+
+#define VOICE_PORT 20033
+#define BUFSIZE 2048
+
+#define PRINT_TTYRT 1
+
+#define PIC_ADD "0.0.0.0"
+#define PIC_PORT 9985
+
+#if PRINT_TTYRT > 0
+#define print_tty(...) printf(__VA_ARGS__)
+#else
+#define print_tty(...) \
+    ;                  \
+    {                  \
+    }
+#endif
+
+#if PRINT_TTYRT > 1
+#define print_tty_t(...) printf(__VA_ARGS__)
+#else
+#define print_tty_t(...) \
+    ;                    \
+    {                    \
+    }
+#endif
+
+
+
+// tty recv fifo
+std::deque<uint8_t> fifo;
+std::mutex fifo_mutex;
+std::condition_variable fifo_cv;
+
+std::deque<uint8_t *> fifo_ambe;
+std::deque<uint8_t *> fifo_pcm;
+
+struct AudioBlock
+{
+    short data[FRAMES_PER_BLOCK * CHANNELS];
+    int frames;
+};
+
+struct LFloatBlock
+{
+    double data[FRAMES_PER_BLOCK * CHANNELS];
+    int frames;
+};
+
+struct FloatBlock
+{
+    float data[FRAMES_PER_BLOCK * CHANNELS];
+    int frames;
+};
+
+struct U8Block
+{
+    uint8_t data[FRAMES_PER_BLOCK * CHANNELS * 8];
+    int frames;
+};
+
+
+typedef struct comp
+{
+    float re;
+    float im;
+} comp_t;
+
+struct ComplexBlock
+{
+    comp_t data[FRAMES_PER_BLOCK * CHANNELS];
+    int frames;
+};
+
+// 三个线程共享控制
+std::atomic<bool> running(true);
+
+// 环形缓冲结构
+struct RingBuffer
+{
+    std::vector<AudioBlock> buffer;
+    std::atomic<int> writeIndex{0};
+    std::atomic<int> readIndex{0};
+    int size;
+
+    RingBuffer(int n) : buffer(n), size(n) {}
+
+    // 写入块，返回 true 成功，false 队列满丢旧数据
+    bool push(const AudioBlock &blk)
+    {
+        int next = (writeIndex + 1) % size;
+        if (next == readIndex.load())
+        {
+            // 队列满，丢最老数据
+            readIndex.store((readIndex + 1) % size);
+        }
+        buffer[writeIndex] = blk;
+        writeIndex.store(next);
+        return true;
+    }
+
+    // 读取块，返回 true 成功，false 队列空
+    bool pop(AudioBlock &blk)
+    {
+        if (readIndex.load() == writeIndex.load())
+            return false; // 空
+        blk = buffer[readIndex];
+        readIndex.store((readIndex + 1) % size);
+        return true;
+    }
+};
+
+
+RingBuffer recordBuffer(BUFFER_BLOCKS);
+RingBuffer playBuffer(BUFFER_BLOCKS);
+
+
+/*********************** gui *************/
+
+#define print_log(...) \
+    wprintw(win_log, __VA_ARGS__);\
+    wrefresh(win_log);\
+
+#define print_wav_loc(x,y,...)\
+    wmove(win_wav, x, y); \
+    wprintw(win_wav, __VA_ARGS__); \
+    wrefresh(win_wav); \
+
+WINDOW *win_wav;
+WINDOW *win_con;
+WINDOW *win_log;
+
+int max_y, max_x;
+
+void gui_init()
+{
+    // 初始化ncurses
+    initscr();
+    cbreak();
+    noecho();
+    curs_set(0); // 隐藏光标
+
+    getmaxyx(stdscr, max_y, max_x);
+
+
+    // 计算窗口大小
+    int wav_x = 0, wav_y = 0;
+    int wav_h = max_y * 3 / 5, wav_w = max_x;
+
+    int con_x = 0, con_y = wav_h;
+    int con_h = max_y - wav_h, con_w = con_h * 2;
+
+    int log_x = con_w, log_y = wav_h;
+    int log_h = con_h, log_w = max_x - con_w;
+
+    // 创建窗口
+    win_wav = newwin(wav_h, wav_w, wav_y, wav_x);
+    win_con = newwin(con_h, con_w, con_y, con_x);
+    win_log = newwin(log_h, log_w, log_y, log_x);
+
+    // 绘制边框
+    box(win_wav, 0, 0);
+    box(win_con, 0, 0);
+
+    scrollok(win_log, 1);
+
+    // 刷新窗口
+    wrefresh(win_wav);
+    wrefresh(win_con);
+    wrefresh(win_log);
+}
+
+/*************** wav *******************/
+
+void draw_wav(struct AudioBlock &bk)
+{
+    int h,w;
+    getmaxyx(win_wav, h, w);
+
+    w -= 2;
+
+    float frame_per_pixel = (float)bk.frames / w;
+    int pixels = bk.frames / frame_per_pixel;
+
+    werase(win_wav);
+    box(win_wav, 0, 0);
+    for (int i = 1; i < pixels; i++)
+    {
+        wmove(win_wav, (bk.data[(int)(i*frame_per_pixel)] * h * 2 / 65535) + h / 2, i);
+        wprintw(win_wav, "*");
+        // print_log("%d, %d\n", i, (bk.data[(int)(i*frame_per_pixel)] * h * 2 / 65535) + h / 2)
+    }
+    wrefresh(win_wav);
+    
+}
+
+void draw_wav(struct LFloatBlock &bk)
+{
+    int h,w;
+    getmaxyx(win_wav, h, w);
+
+    w -= 2;
+
+    float frame_per_pixel = (float)bk.frames / w;
+    int pixels = bk.frames / frame_per_pixel;
+
+    werase(win_wav);
+    box(win_wav, 0, 0);
+    for (int i = 1; i < pixels; i++)
+    {
+        wmove(win_wav, (bk.data[(int)(i*frame_per_pixel)] * h / 2) + h / 2, i);
+        wprintw(win_wav, "*");
+        // print_log("%lf ", (bk.data[(int)(i*frame_per_pixel)]));
+    }
+    // print_log("\n");
+    wrefresh(win_wav);
+    
+}
+
+/* ------------------------- fft ------------------------------------- */
+
+#include <fftw3.h>
+
+std::vector<float> window;
+int last_N;
+
+#define PI 3.14159265358979323846          // 圆周率
+
+void window_init(int N)
+{
+    // 0.35875, 0.48829, 0.14128, 0.01168
+
+    window.assign(N,0);
+    float M = static_cast<float>(N - 1);
+
+    for (int n = 0; n < N; n++)
+        window[n] = 0.35875 - 0.48829 * cosf((2.0f * PI * n) / M) +
+                  0.14128 * cosf((4.0f * PI * n) / M) -
+                  0.01168 * cosf((6.0f * PI * n) / M);
+}
+
+
+void draw_fft(fftw_complex* f, int N)
+{
+    int h, w;
+    getmaxyx(win_wav, h, w);
+
+    int nfft = N / 2 + 1;     // r2c 有效频点数
+
+    werase(win_wav);
+    box(win_wav, 0, 0);
+
+    for (int i = 1; i < nfft && i < w - 1; i++)
+    {
+        double mag = f[i][0] * f[i][0] + f[i][1] * f[i][1];
+
+        // dB 幅度（简单保护）
+        // print_log("%lf ", 10.0 * log10(mag));
+        mag = (mag <= 1e-12) ? -50.0 : 10.0 * log10(mag);
+
+
+        // 映射到窗口高度
+        int y_top = (int)((-(mag - 35)) * (h - 2) / 50.0);
+        if (y_top < 0)       y_top = 0;
+        if (y_top > h - 2)   y_top = h - 2;
+
+        for (int y = h - 2; y >= y_top; y--)
+        {
+            mvwaddch(win_wav, y, i, '*');
+        }
+    }
+    // print_log("\n");
+    wrefresh(win_wav);
+}
+
+void fft(struct AudioBlock &bk)
+{
+    int h, w;
+    getmaxyx(win_wav, h, w);
+
+    int N = (w - 2) * 2;            // FFT 大小 = 窗口宽度 - 2
+    if (N <= 0) return;
+
+    double *in = (double*)fftw_alloc_real(sizeof(double) * N);
+    fftw_complex *out = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (N / 2 + 1));
+
+    // 输入数据（单声道）
+    for (int i = 0; i < N; i++)
+    {
+        in[i] = (double)bk.data[i] / 32768.0;
+    }
+
+    fftw_plan p = fftw_plan_dft_r2c_1d(N, in, out, FFTW_ESTIMATE);
+
+    fftw_execute(p);
+
+    draw_fft(out, N);
+
+    fftw_destroy_plan(p);
+    fftw_free(in);
+    fftw_free(out);
+}
+
+void fft(struct LFloatBlock &bk)
+{
+    int h, w;
+    getmaxyx(win_wav, h, w);
+
+    int N = (w - 2) * 2;            // FFT 大小 = 窗口宽度 - 2
+    if (N <= 0) return;
+
+    double *in = (double*)fftw_alloc_real(sizeof(double) * N);
+    fftw_complex *out = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (N / 2 + 1));
+
+    if (last_N != N)
+    {
+        window_init(N);
+    }
+
+    // 输入数据（单声道）
+    for (int i = 0; i < N; i++)
+    {
+        // double win = 0.54 - 0.46 * cos(2.0 * PI * i / (N - 1));
+        in[i] = bk.data[i] * window[i];
+    }
+
+    fftw_plan p = fftw_plan_dft_r2c_1d(N, in, out, FFTW_ESTIMATE);
+
+    fftw_execute(p);
+
+    draw_fft(out, N);
+
+    fftw_destroy_plan(p);
+    fftw_free(in);
+    fftw_free(out);
+}
+
+
+/* --------------- agc ------------------ */
+
+void agc(struct AudioBlock &bk, struct LFloatBlock &out)
+{
+    static double gain = 1;
+    const double step = 0.01;
+
+    double max = 0.0000001;
+
+    for (int i = 0; i < bk.frames; i++)
+    {
+        out.data[i] = (double)bk.data[i] / 32768.0;
+        max = max > fabs(out.data[i]) ? max : fabs(out.data[i]);
+    }  
+    out.frames = bk.frames;
+    gain = 1 / max ;
+    // gain = 1 / max * 0.5 + gain * 0.5;
+
+    for (int i = 0; i < bk.frames; i++)
+    {
+        out.data[i] *= gain;
+    }
+
+}
+
+/* ----------------ddc----------------- */
+
+#define IF_FREQ 12000
+
+void ddc(struct LFloatBlock &in, struct ComplexBlock &out)
+{
+    static double phase = 0;
+    out.frames = in.frames;
+
+    for (int i = 0; i < in.frames; i++)
+    {
+        out.data[i].re = in.data[i] * cos(phase);
+        out.data[i].im = -1 * in.data[i] * sin(phase);
+        phase += 2 * PI * IF_FREQ / RATE;
+        if (phase > 2 * PI)
+            phase -= 2 * PI;
+    }
+    
+}
+
+/* ------------constellation------------ */
+
+#define CON_POINTS 384
+int con_num_points = CON_POINTS < FRAMES_PER_BLOCK ? CON_POINTS : FRAMES_PER_BLOCK;
+
+void draw_con(struct ComplexBlock &in)
+{
+
+    int h, w;
+    getmaxyx(win_con, h, w);
+    werase(win_con);
+    box(win_con, 0, 0);
+
+    for (int i = 0; i < CON_POINTS; i++)
+    {
+        int x, y;
+
+        if (in.data[i].re < -1.1)
+            x = 1;
+        else if (in.data[i].re > 1.1)
+            x = w - 2;
+        else
+            x = (in.data[i].re * 2 + 2.2) * (w - 2) / 4.4 + 1;
+
+        if (in.data[i].im < -1.1)
+            y = h - 2;
+        else if (in.data[i].im > 1.1)
+            y = 1;
+        else
+            y = h - 1 - (in.data[i].im + 1.1) * (h - 2) / 2.2;
+
+        // print_log("(%.3f,%.3f) ", in.data[i].re, in.data[i].im);
+        // print_log("(%d,%d) ", x, y);
+        wmove(win_con, y, x);
+        wprintw(win_con, "+");
+    }
+    // print_log("\n");
+    wrefresh(win_con);
+    
+}
+
+/* -----------------LPF----------------- */
+
+double taps_12k_48k[] = {-1.5614697728945395e-18,-0.0018878784030675888,2.2449135885484886e-18,0.00386247830465436,-4.191196777991858e-18,-0.008242466486990452,\
+                        7.104016524965676e-18,0.015947114676237106,-1.0539921303080265e-17,-0.028676558285951614,1.3975825254014242e-17,0.05071856454014778,\
+                        -1.6888644173807447e-17,-0.09801590442657471,1.8834927363250817e-17,0.3159417510032654,0.5007057785987854,0.3159417510032654,1.8834927363250817e-17,\
+                        -0.09801590442657471,-1.6888644173807447e-17,0.05071856454014778,1.3975825254014242e-17,-0.028676558285951614,-1.0539921303080265e-17,\
+                        0.015947114676237106,7.104016524965676e-18,-0.008242466486990452,-4.191196777991858e-18,0.00386247830465436,2.2449135885484886e-18,\
+                        -0.0018878784030675888,-1.5614697728945395e-18};
+
+#define LPF_NTAPS (sizeof(taps_12k_48k) / sizeof(double))
+
+void fir_lpf(const ComplexBlock &in, ComplexBlock &out)
+{
+    static comp_t history[LPF_NTAPS - 1];
+    memset(&out.data, 0, sizeof(out.data));
+
+    out.frames = in.frames;
+
+    for (int n = 0; n < in.frames; n++)
+    {
+        float acc_re = 0.0f;
+        float acc_im = 0.0f;
+
+        for (int k = 0; k < LPF_NTAPS; k++)
+        {
+            float r,i;
+
+            int idx = n - k;
+            if (idx >= 0)
+            {
+                r = in.data[idx].re;
+                i = in.data[idx].im;
+            }
+            else
+            {
+                i = history[LPF_NTAPS - 1 + idx].im;
+                r = history[LPF_NTAPS - 1 + idx].re;
+            }
+
+            double h = taps_12k_48k[k];
+
+            acc_re += r * h;
+            acc_im += i * h;
+        }
+
+        out.data[n].re = acc_re;
+        out.data[n].im = acc_im;
+    }
+
+    // 更新历史：拷贝当前块最后 LPF_NTAPS-1 个样本
+    if (in.frames >= LPF_NTAPS - 1)
+    {
+        memcpy(history,
+               &in.data[in.frames - (LPF_NTAPS - 1)],
+               (LPF_NTAPS - 1) * sizeof(comp_t));
+    }
+    else
+    {
+        // 块比 taps 还短（很少见，但要安全）
+        memmove(history,
+                history + in.frames,
+                (LPF_NTAPS - 1 - in.frames) * sizeof(comp_t));
+
+        memcpy(history + (LPF_NTAPS - 1 - in.frames),
+               in.data,
+               in.frames * sizeof(comp_t));
+    }
+}
+
+/* --------------symbol sync----------- */
+typedef struct
+{
+    float phase;
+    float freq;
+
+    float kp;
+    float ki;
+    float integ;
+
+    comp_t y_z1;   // y[n-1]
+    comp_t y_z2;   // y[n-2]
+
+} gardner_ted_t;
+
+static gardner_ted_t st;
+
+void gardner_init(float sps)
+{
+    memset(&st, 0, sizeof(st));
+
+    st.phase = 0.0f;
+    st.freq  = 1.0f / sps;
+
+    st.kp = 5e-4f;
+    st.ki = 1e-6f;
+}
+
+static inline comp_t farrow_interp(
+    comp_t xm1,
+    comp_t x0,
+    comp_t x1,
+    comp_t x2,
+    float mu)
+{
+    comp_t c1, c2, c3, y;
+
+    c1.re = 0.5f*(x2.re - x1.re - x0.re + xm1.re);
+    c1.im = 0.5f*(x2.im - x1.im - x0.im + xm1.im);
+
+    c2.re = 1.5f*x1.re - 0.5f*(x2.re + x0.re + xm1.re);
+    c2.im = 1.5f*x1.im - 0.5f*(x2.im + x0.im + xm1.im);
+
+    c3 = x0;
+
+    y.re = (c1.re*mu + c2.re)*mu + c3.re;
+    y.im = (c1.im*mu + c2.im)*mu + c3.im;
+
+    return y;
+}
+int gardner_process_block(
+    ComplexBlock &in,
+    ComplexBlock &out)
+{
+    int out_cnt = 0;
+
+    for (int i = 0; i < in.frames; i++)
+    {
+        /* ---------- NCO ---------- */
+        st.phase += st.freq;
+        if (st.phase < 1.0f)
+            continue;
+
+        st.phase -= 1.0f;
+        float mu = st.phase;
+
+        /* ---------- Interpolation (MID only) ---------- */
+        comp_t y = farrow_interp(
+            in.data[i-1], in.data[i],
+            in.data[i+1], in.data[i+2],
+            mu);
+
+        /* ---------- Gardner TED (symbol-spaced) ---------- */
+        float err =
+            st.y_z1.re * (st.y_z2.re - y.re) +
+            st.y_z1.im * (st.y_z2.im - y.im);
+
+        float p =
+            st.y_z1.re * st.y_z1.re +
+            st.y_z1.im * st.y_z1.im + 1e-6f;
+
+        err /= p;
+
+        /* ---------- Loop filter ---------- */
+        st.integ += st.ki * err;
+
+        if (st.integ >  0.02f) st.integ =  0.02f;
+        if (st.integ < -0.02f) st.integ = -0.02f;
+
+        float freq = (1.0f / 5.0f) + st.integ + st.kp * err;
+
+        if (freq > 0.21f) freq = 0.21f;
+        if (freq < 0.19f) freq = 0.19f;
+
+        st.freq = freq;
+
+        /* ---------- Shift & output ---------- */
+        st.y_z2 = st.y_z1;
+        st.y_z1 = y;
+
+        out.data[out_cnt++] = y;
+
+    }
+
+    out.frames = out_cnt;
+    // print_log("%d\n", out_cnt);
+    return out_cnt;
+}
+
+/* --------------multiply--------------- */
+
+void multiply_const(ComplexBlock &in, double a)
+{
+    for (int i = 0; i < in.frames; i++)
+    {
+        in.data[i].im *= a;
+        in.data[i].re *= a;
+    }
+    
+}
+
+inline comp_t multiply_cc(comp_t &a, comp_t &b)
+{
+    comp_t o;
+    o.re = a.re * b.re - a.im * b.im;
+    o.im = a.re * b.im + a.im * b.re;
+
+    return o;
+}
+
+/* -------------costas loop------------- */
+
+static float costas_phase = 0, costas_freq = 0;
+static float costas_max_freq = 1, costas_min_freq = -1;
+static float costas_loop_bw = 0.068;
+static float costas_alpha = 0, costas_beta = 0;
+static float costas_damping;
+
+void costas_init(float bw)
+{
+    costas_loop_bw = bw;
+    costas_damping = sqrtf(2.0f) / 2.0f;
+    float denom = (1.0 + 2.0 * costas_damping * costas_loop_bw + costas_loop_bw * costas_loop_bw);
+    costas_alpha = (4 * costas_damping * costas_loop_bw) / denom;
+    costas_beta = (4 * costas_loop_bw * costas_loop_bw) / denom;
+}
+
+void costas_loop(ComplexBlock &in, ComplexBlock &out)
+{
+    
+
+    out.frames = in.frames;
+    for (int i = 0; i < in.frames; i++)
+    {
+        comp_t nco_out = {
+            .re = cosf(costas_phase),
+            .im = -sinf(costas_phase)
+        };
+
+        out.data[i] = multiply_cc(in.data[i], nco_out);
+
+        float costas_error = out.data[i].im * out.data[i].re;
+        costas_error = costas_error > 1 ? 1 : costas_error;
+        costas_error = costas_error < -1 ? -1 : costas_error;
+
+        
+        costas_freq = costas_freq + costas_beta * costas_error;
+        costas_phase = costas_phase + costas_freq + costas_alpha * costas_error;
+
+        while (costas_phase > (2 * PI))
+            costas_phase -= 2 * PI;
+        while (costas_phase < (-2 * PI))
+            costas_phase += 2 * PI;
+
+        if (costas_freq > costas_max_freq)
+            costas_freq = costas_max_freq;
+        else if (costas_freq < costas_min_freq)
+            costas_freq = costas_min_freq;
+
+    }
+       
+}
+
+/* ---------------c2r-------------------- */
+
+void complex2real(ComplexBlock &in, FloatBlock &out)
+{
+    for (int i = 0; i < in.frames; i++)
+    {
+        out.data[i] = in.data[i].re; 
+    }
+    out.frames = in.frames;
+}
+
+/* ----------------delay------------------- */
+
+void delay_1(FloatBlock &in, FloatBlock &out)
+{
+    static float history = 0;
+
+    out.frames = in.frames;
+    out.data[0] = history;
+
+    for (int i = 0; i < in.frames - 1; i++)
+    {
+        out.data[i + 1] = in.data[i];
+    }
+    history = in.data[in.frames];
+
+}
+
+/* ---------------stream control-------------- */
+
+void stream_fix_out(FloatBlock &in, FloatBlock &out, std::deque<float> &fifo, int onum)
+{
+    for (int i = 0; i < in.frames; i++)
+    {   
+        fifo.push_back(in.data[i]);
+    }
+
+    if (fifo.size() >= onum)
+    {
+        out.frames = onum;
+        for (int i = 0; i < onum; i++)
+        {
+            out.data[i] = fifo.front();
+            fifo.pop_front();
+        }
+        
+    }
+    else
+    {
+        out.frames = 0;
+    }
+    
+}
+
+/* ---------------viterbi---------------- */
+#include "viterbi27.h"
+
+void viterbi(FloatBlock &in, U8Block &out, v27 &vi)
+{
+    int i, j;
+	float current_in[16];
+	unsigned char current_in_uchar[16];
+
+    if (in.frames == 0)
+    {
+        out.frames = 0;
+    }
+    else 
+    {
+        out.frames = in.frames / 16;
+        for(i=0; i<out.frames; i++)
+        {
+            for(j=0; j<16; j++)
+            {
+                current_in[j] = in.data[i*16+j] * 127.5 + 127.5;
+                if(current_in[j]<0.0) current_in[j] = 0;
+                if(current_in[j]>255.0) current_in[j] = 255;
+
+                current_in_uchar[j] = (unsigned char)(current_in[j]);
+            }
+
+            vitfilt27_decode(&vi, current_in_uchar, (unsigned char *)out.data+i, 16);
+        }
+    }	
+}
+
+/* ---------------unpack---------------- */
+
+void unpack_8_bits(U8Block &in, U8Block &out)
+{
+    for (int i = 0; i < in.frames; i++)
+    {
+        for (int j = 0; j < 8; j++)
+        {
+            out.data[i * 8 + j] = in.data[i] & (1 << (7 - j)) ? 1 : 0;
+        }
+        
+    }
+    
+    out.frames = in.frames * 8;
+}
+
+/* ------------------fec------------------ */
+
+extern "C"
+{
+	#include "ccsds.h"
+}
+
+
+
+void zmq_tran_tm(unsigned char *data, int len);
+void socket_tcp_tran(unsigned char * buf, int len);
+void fec_callback(unsigned char *buf, unsigned short len, int16_t byte_corr, void *obj_ptr)
+{
+    static time_t time_curr;
+    static struct tm *tblock_curr;
+
+    time_curr = time(NULL);
+    tblock_curr = gmtime(&time_curr);
+
+    print_log("\n**** %02d:%02d:%02d, byte_corr = %d\n", tblock_curr->tm_hour, tblock_curr->tm_min, tblock_curr->tm_sec, byte_corr);
+    if (byte_corr != -1)
+    {
+        zmq_tran_tm(buf, len);
+        socket_tcp_tran(buf, len);
+    }
+}
+
+void fec_init(Ccsds &cc)
+{
+    ccsds_init(&cc, 0x1ACFFC1D, 223, nullptr, fec_callback);
+
+	cc.cfg_using_m = 1;
+	cc.cfg_using_convolutional_code = 0;
+}
+
+void fec_work(U8Block &in, Ccsds &cc)
+{
+    if (in.frames == 0)
+    {
+        return;
+    }    
+    ccsds_rx_proc(&cc, in.data, in.frames);
+	ccsds_pull(&cc);
+}
+
+/*****************************************/
+
+void zmq_tran_c(struct ComplexBlock &);
+
+std::deque<float> vf1, vf2;
+v27 vi1, vi2;
+Ccsds cc1, cc2;
+void processSignal(AudioBlock &blk)
+{
+    struct LFloatBlock lfblk;
+    struct FloatBlock fb1, fb2;
+    struct ComplexBlock cb1, cb2;
+    struct FloatBlock fb3, fb4;
+    struct U8Block ub1, ub2;
+    struct U8Block ub3, ub4;
+
+
+    agc(blk, lfblk);
+    fft(lfblk);
+    ddc(lfblk, cb1);
+    fir_lpf(cb1, cb2);
+    gardner_process_block(cb2, cb1);
+    multiply_const(cb1, 1.9);
+    costas_loop(cb1, cb2);
+    draw_con(cb2);
+    zmq_tran_c(cb2);
+    complex2real(cb2, fb1);
+    delay_1(fb1, fb2);
+    stream_fix_out(fb1, fb3, vf1, FRAMES_PER_BLOCK);
+    stream_fix_out(fb2, fb4, vf2, FRAMES_PER_BLOCK);
+    viterbi(fb3, ub1, vi1);
+    viterbi(fb4, ub2, vi2);
+    unpack_8_bits(ub1, ub3);
+    unpack_8_bits(ub2, ub4);
+    fec_work(ub3, cc1);
+    fec_work(ub4, cc2);
+
+    // zmq_tran_tm(ub4.data, ub4.frames);
+
+    // print_log("%d\n",cb1.frames);
+
+
+
+
+    // static int refresh_cnt = 0;
+    // if (++refresh_cnt >= 1000 / 40 / 5)
+    // {
+    //     refresh_cnt = 0;
+    //     // draw_wav(fblk);
+    //     fft(fblk);
+    // }
+    
+
+}
+
+void zmq_init();
+void socket_tcp_init();
+void main_init()
+{
+    socket_tcp_init();
+    gui_init();
+    zmq_init();
+    gardner_init(5);
+    costas_init(0.068);
+    vitfilt27_init(&vi1);
+    vitfilt27_init(&vi2);
+    fec_init(cc1);
+    fec_init(cc2);
+}
+
+/************************** ZMQ source *******************/
+
+#include <stdio.h>
+#include <assert.h>
+#include <zmq.h>
+#include <string.h>
+
+void *context;
+void *subscriber;
+void *ctx_t;
+void *sock_t;
+float zmq_tbuf[FRAMES_PER_BLOCK * 2 * 2];
+
+void *ctx_tm;
+void *sock_tm;
+unsigned char tm_buf[2048];
+const unsigned char msghead[10] = {0x07, 0x06, 0x0A, 0x00, 0x00, 0x00, 0x00, 0xDF, 0x01, 0x00};
+
+void zmq_init()
+{
+int rc = 0;
+#if (ZMQ_SOURCE == 1)
+    // 1. Create the ZeroMQ context
+    context = zmq_ctx_new();
+
+    // 2. Create the subscriber socket
+    subscriber = zmq_socket(context, ZMQ_SUB);
+
+    // 3. Connect to the publisher's endpoint
+    rc = zmq_connect(subscriber, "tcp://localhost:59000");
+    assert(rc == 0);
+
+    // 4. Subscribe to a topic (empty string means subscribe to everything)
+    rc = zmq_setsockopt(subscriber, ZMQ_SUBSCRIBE, "", 0);
+    assert(rc == 0);
+#endif
+#if (ZMQ_IF_OUT == 1)
+    ctx_t = zmq_ctx_new();
+    sock_t = zmq_socket(ctx_t, ZMQ_PUB);
+    rc = zmq_bind(sock_t, "tcp://0.0.0.0:59001");
+    if (rc != 0) {
+        perror("zmq_bind");
+        print_log("zmq error: %s\n", zmq_strerror(errno));
+        exit(1);
+    }
+#endif
+    ctx_tm = zmq_ctx_new();
+    sock_tm = zmq_socket(ctx_tm, ZMQ_PUB);
+    rc = zmq_bind(sock_tm, "tcp://0.0.0.0:5555");
+    if (rc != 0) {
+        perror("zmq_bind");
+        print_log("zmq error: %s\n", zmq_strerror(errno));
+        exit(1);
+    }
+}
+
+void zmq_close()
+{
+    // 6. Clean up
+#if (ZMQ_SOURCE == 1)
+    zmq_close(subscriber);
+    zmq_ctx_destroy(context);
+#endif
+#if (ZMQ_IF_OUT == 1)
+    zmq_close(sock_t);
+    zmq_ctx_term(ctx_t);
+#endif
+    zmq_close(sock_tm);
+    zmq_ctx_term(ctx_tm);
+}
+
+
+void zmq_main() {
+#if (ZMQ_SOURCE == 1) 
+
+    // 5. Receive messages indefinitely
+    while(running.load()) {
+        zmq_msg_t msg;
+        zmq_msg_init(&msg);
+
+        int bytes = zmq_msg_recv(&msg, subscriber, 0);
+        if (bytes < 0) {
+            perror("zmq_msg_recv");
+            zmq_msg_close(&msg);
+            break;
+        }
+
+        int16_t *samples = (int16_t *)zmq_msg_data(&msg);
+        int nsamp = bytes / sizeof(int16_t);
+        int nblock = nsamp / FRAMES_PER_BLOCK;
+
+        // print_log("recv %d bytes = %d samples = %d blocks\n", bytes, nsamp, nblock);
+
+        for (int i = 0; i < nblock; i++)
+        {
+            AudioBlock blk;
+            blk.frames = FRAMES_PER_BLOCK;
+            memcpy(&blk.data, samples + i * FRAMES_PER_BLOCK, FRAMES_PER_BLOCK * sizeof(short));
+            recordBuffer.push(blk);
+        }
+        
+        zmq_msg_close(&msg);
+    }
+#endif
+}
+
+void zmq_tran_c(struct ComplexBlock &in)
+{
+#if (ZMQ_IF_OUT == 1)
+    for (int k = 0; k < in.frames; k++) {
+            zmq_tbuf[k * 2] = (float)in.data[k].re;
+            zmq_tbuf[k * 2 + 1] = (float)in.data[k].im;
+            // zmq_tbuf[k++] = 0;
+            // zmq_tbuf[k++] = 0;
+        }
+
+        // 一次发送 N 个 complex
+        zmq_send(sock_t,
+                 zmq_tbuf,
+                 in.frames * 2 * sizeof(float),
+                 0);
+#endif
+}
+
+void zmq_tran_tm(unsigned char *data, int len)
+{
+    if (len <= 0)
+        return;
+
+    memcpy(tm_buf, msghead, sizeof(msghead));
+    unsigned int ulen = len;
+    tm_buf[4 + 0] = (ulen & 0xFF000000U) >> 24;
+    tm_buf[4 + 1] = (ulen & 0x00FF0000U) >> 16;
+    tm_buf[4 + 2] = (ulen & 0x0000FF00U) >> 8;
+    tm_buf[4 + 3] = (ulen & 0x000000FFU) >> 0;
+
+    for (int k = 0; k < len; k++) {
+            tm_buf[k + sizeof(msghead)] = data[k];
+        }
+
+        zmq_send(sock_tm,
+                 tm_buf,
+                 len + sizeof(msghead),
+                 0);
+}
+
+/***********************socket tcp*************************/
+
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <vector>
+
+static int server_fd = -1;
+static std::vector<int> clients;
+static std::mutex clients_mutex;
+
+void socket_tcp_init()
+{
+    server_fd = socket(AF_INET, SOCK_STREAM, 0);
+
+    int opt = 1;
+    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR,
+               &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;   // 0.0.0.0
+    addr.sin_port = htons(PIC_PORT);
+
+    if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0)
+    {
+        perror("bind");
+        close(server_fd);
+        exit(1);
+    }
+    if(listen(server_fd, 10) < 0)
+    {
+        perror("listen");
+        close(server_fd);
+        exit(1);
+    }
+
+}
+
+void socket_tcp_tran(unsigned char * data, int len)
+{
+    std::lock_guard<std::mutex> lock(clients_mutex);
+
+    for (auto it = clients.begin(); it != clients.end(); ) {
+        if (send(*it, data, len, 0) <= 0) {
+            close(*it);
+            it = clients.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void socket_tcp_close()
+{
+    close(server_fd);
+}
+
+void socket_tcp_main()
+{
+    while (running.load())
+    {
+        int cfd = accept(server_fd, nullptr, nullptr);
+        if (cfd >= 0) {
+            std::lock_guard<std::mutex> lock(clients_mutex);
+            clients.push_back(cfd);
+        }
+
+    }
+    
+}
+/**********************************************************/
+
+// 录音线程
+void captureThread()
+{
+    snd_pcm_t *capture_handle;
+    snd_pcm_hw_params_t *hw_params;
+    int err;
+
+    if ((err = snd_pcm_open(&capture_handle, PCM_DEVICE, SND_PCM_STREAM_CAPTURE, 0)) < 0)
+    {
+        std::cerr << "无法打开录音设备: " << snd_strerror(err) << std::endl;
+        return;
+    }
+
+    snd_pcm_hw_params_alloca(&hw_params);
+    snd_pcm_hw_params_any(capture_handle, hw_params);
+    snd_pcm_hw_params_set_access(capture_handle, hw_params, SND_PCM_ACCESS_RW_INTERLEAVED);
+    snd_pcm_hw_params_set_format(capture_handle, hw_params, SND_PCM_FORMAT_S16_LE);
+    snd_pcm_hw_params_set_channels(capture_handle, hw_params, CHANNELS);
+
+    unsigned int rate = RATE;
+    snd_pcm_hw_params_set_rate_near(capture_handle, hw_params, &rate, 0);
+
+    snd_pcm_uframes_t period_size = FRAMES_PER_BLOCK;
+    snd_pcm_uframes_t buffer_size = period_size * 4;
+    snd_pcm_hw_params_set_period_size_near(capture_handle, hw_params, &period_size, 0);
+    snd_pcm_hw_params_set_buffer_size_near(capture_handle, hw_params, &buffer_size);
+
+    snd_pcm_hw_params(capture_handle, hw_params);
+    snd_pcm_prepare(capture_handle);
+
+    while (running.load())
+    {
+        AudioBlock blk;
+        err = snd_pcm_readi(capture_handle, blk.data, FRAMES_PER_BLOCK);
+        if (err == -EPIPE)
+        {
+            snd_pcm_recover(capture_handle, err, 1);
+            continue;
+        }
+        else if (err < 0)
+        {
+            std::cerr << "录音错误: " << snd_strerror(err) << std::endl;
+            break;
+        }
+        blk.frames = err;
+        recordBuffer.push(blk);
+    }
+
+    snd_pcm_close(capture_handle);
+}
+
+void u16cpy(void *dst, void *rec)
+{
+    uint8_t *_dst = (uint8_t *)dst;
+    uint8_t *_rec = (uint8_t *)rec;
+
+    _dst[0] = _rec[1];
+    _dst[1] = _rec[0];
+}
+
+// 处理线程
+void processThread()
+{
+    while (running.load())
+    {
+        AudioBlock blk;
+        AudioBlock blkr;
+        if (recordBuffer.pop(blk))
+        {
+            processSignal(blk); // 信号处理
+        }
+        else
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+}
+
+
+int main()
+{
+    printf("\033[8;40;100");  // 40 行，120 列
+    fflush(stdout);
+
+    std::signal(SIGINT, [](int)
+                { running.store(false); });
+
+    main_init();
+    print_log("start running\n");
+
+#if (ZMQ_SOURCE == 1)
+    std::thread tZMQ(zmq_main);
+    tZMQ.detach();
+#else
+    std::thread tCapture(captureThread);
+    captureThread.detach();
+#endif
+
+    std::thread tProcess(processThread);
+    std::thread tTCP(socket_tcp_main);
+
+    tTCP.detach();
+    tProcess.join();
+    
+
+    endwin();
+    zmq_close();
+    socket_tcp_close();
+    return 0;
+}
