@@ -34,7 +34,7 @@
 #endif
 
 #define ZMQ_SOURCE 0
-#define ZMQ_IF_OUT 0
+#define ZMQ_IF_OUT 1
 
 
 #define PCM_DEVICE "pulse_monitor"
@@ -606,8 +606,8 @@ void fll_init(float sps, float ro, int fsize, float bw)
 
         const size_t index = fsize - i - 1;
         d_taps_lower[index] = {
-            .re = cosf(-2 * PI * (1 + ro) * k),
-            .im = -sinf(-2 * PI * (1 + ro) * k)};
+            .re = tap * cosf(-2 * PI * (1 + ro) * k),
+            .im = tap * -sinf(-2 * PI * (1 + ro) * k)};
         d_taps_upper[index] = {
             .re = d_taps_lower[index].re,
             .im = -d_taps_lower[index].im};
@@ -677,9 +677,11 @@ void fll_work(ComplexBlock &in, ComplexBlock &out)
         out.data[i] = multiply_cc(in.data[i], nco_out);
 
 
-        comp_t o_u = up_filter(out.data[i]);
-        comp_t o_l = lo_filter(out.data[i]);
+        comp_t o_l = up_filter(out.data[i]);
+        comp_t o_u = lo_filter(out.data[i]);
         float fll_error = (o_l.im * o_l.im + o_l.re * o_l.re) - (o_u.im * o_u.im + o_u.re * o_u.re);
+
+        // print_log("%f\n", fll_error);
 
         fll_freq = fll_freq + fll_beta * fll_error;
         fll_phase = fll_phase + fll_freq + fll_alpha * fll_error;
@@ -1051,8 +1053,8 @@ void processSignal(AudioBlock &blk)
     ddc(lfblk, cb1);
     fir_lpf(cb1, cb2);
     fll_work(cb2, cb1);
+    multiply_const(cb1, 2);
     gardner_process_block(cb1, cb2);
-    multiply_const(cb2, 1.9);
     costas_loop(cb2, cb1);
     draw_con(cb1);
     zmq_tran_c(cb1);
@@ -1098,6 +1100,7 @@ void main_init()
     vitfilt27_init(&vi2);
     fec_init(cc1);
     fec_init(cc2);
+    fll_init(5, 0.35, 100, 0.01);
 }
 
 /************************** ZMQ source *******************/
