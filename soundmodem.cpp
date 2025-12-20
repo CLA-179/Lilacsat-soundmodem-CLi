@@ -37,7 +37,8 @@
 #define ZMQ_IF_OUT 0
 
 
-#define PCM_DEVICE "pulse_monitor"
+//#define PCM_DEVICE "pulse_monitor"
+#define PCM_DEVICE "default"
 #define RATE 48000
 #define CHANNELS 1
 #define MS_PER_BLOCK 40
@@ -1350,7 +1351,7 @@ void socket_tcp_tran(unsigned char* data, int len)
         if (ret <= 0)
 #endif
         {
-            closesocket(*it);
+            close(*it);
             it = clients.erase(it);
         }
         else
