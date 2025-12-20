@@ -2,6 +2,7 @@
 
 The ASRTU-1 satellite telemetry receiving software which is displayed in a command-line window. The input signal is a 12kHz intermediate frequency signal. The output consists of two parts: one is sent to the proxy telemetry upload software via ZMQ, and the other part is sent to the SSDV decoding software by BG6LQV via a TCP server.
 
+Compare with GNU Radio:
 
 ![Compare to GNU Radio](./compare2grc.png "Compare to GRC")
 
@@ -28,3 +29,26 @@ sudo apt-get install libfftw3-dev
 `./soundmodem`
 
 ## For Windows
+
+### To compile
+
+#### requirements
+
+* fftw3: https://fftw.org/pub/fftw/fftw-3.3.5-dll64.zip
+* zmq: https://github.com/zeromq/libzmq.git
+
+* ncurses: https://invisible-island.net/archives/ncurses/win32/mingw64.zip
+* Cmake
+
+* MinGW64
+
+#### compile
+
+1. compile zmq with cmake and mingw32-make
+2. compile soundmodem
+
+`g++ *.cpp *.c -I <Path to include> -L <Path to libs> -lWs2_32 -lole32 -luuid -lwinmm -lzmq -lncursesw" -lfftw3-3 -o soundmodem.exe`
+
+### To run
+
+`./soundmodem.exe` or `double click`
