@@ -2,27 +2,39 @@
 #include <vector>
 #include <thread>
 #include <atomic>
-#include <alsa/asoundlib.h>
 #include <csignal>
 #include <cstring>
 #include <deque>
 #include <mutex>
 #include <condition_variable>
 #include <fcntl.h>
-#include <termios.h>
 #include <unistd.h>
-#include <linux/serial.h>
-#include <sys/ioctl.h>
 #include <cstdio>
+#include <cmath>
+#include <complex>
+
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <ncursesw/ncurses.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <mmsystem.h>
+#else
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <ncurses.h>
-#include <cmath>
-#include <complex>
+#include <linux/serial.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <alsa/asoundlib.h>
 
-#define ZMQ_SOURCE 1
-#define ZMQ_IF_OUT 1
+#endif
+
+#define ZMQ_SOURCE 0
+#define ZMQ_IF_OUT 0
 
 
 #define PCM_DEVICE "pulse_monitor"
@@ -525,6 +537,165 @@ void fir_lpf(const ComplexBlock &in, ComplexBlock &out)
     }
 }
 
+/* ----------------fll----------------- */
+
+#include <algorithm>
+comp_t multiply_cc(comp_t &a, comp_t &b);
+
+static float fll_phase = 0, fll_freq = 0;
+static float fll_max_freq = 1, fll_min_freq = -1;
+static float fll_loop_bw = 0.068;
+static float fll_alpha = 0, fll_beta = 0;
+static float fll_damping;
+
+std::vector<comp_t> d_taps_lower;
+std::vector<comp_t> d_taps_upper;
+
+float sinc(float x)
+{
+    // TODO: this seems to be numerically problematic for extremely long filters
+    // TODO: investigate (-epsilon < x < epsilon)
+    const float arg = static_cast<float>(M_PI) * x;
+    return x == 0.0f ? 1.0f : std::sin(arg) / arg;
+}
+
+void fll_init(float sps, float ro, int fsize, float bw)
+{
+    fll_loop_bw = bw;
+
+    fll_max_freq = 2 * PI * (2.0f / sps);
+    fll_min_freq = -2 * PI * (2.0f / sps);
+
+    // fll_damping = sqrtf(2.0f) / 2.0f;
+    // float denom = (1.0 + 2.0 * fll_damping * fll_loop_bw + fll_loop_bw * fll_loop_bw);
+    // fll_alpha = (4 * fll_damping * fll_loop_bw) / denom;
+    // fll_beta = (4 * fll_loop_bw * fll_loop_bw) / denom;
+
+    fll_alpha = 0;
+    fll_beta = 2 * PI * 4 * bw / sps;
+
+    int M = (int)rintf(fsize / sps);
+    float power = 0.0f;
+
+    // Create the baseband filter by adding two sincs together
+    std::vector<float> bb_taps;
+    bb_taps.reserve(fsize);
+    const float half_sps_inv = 2.0f / sps;
+    for (size_t i = 0; i < fsize; i++) {
+        const float k = -M + i * half_sps_inv;
+        const float position = ro * k;
+        const float tap = sinc(position - 0.5f) + sinc(position + 0.5f);
+        power += tap * tap;
+
+        bb_taps.push_back(tap);
+    }
+
+    d_taps_lower.resize(fsize);
+    d_taps_upper.resize(fsize);
+
+    // Create the band edge filters by spinning the baseband
+    // filter up and down to the right places in frequency.
+    // Also, normalize the power in the filters
+    using signed_type = std::make_signed<decltype(fsize)>::type;
+    const signed_type N = (bb_taps.size() - 1) / 2;
+    const float invpower = 1.0f / power;
+    const float inv_twice_sps = 0.5f / sps;
+    for (decltype(fsize) i = 0; i < fsize; i++) {
+        const float tap = bb_taps[i] * invpower;
+        const float k = (static_cast<signed_type>(i) - N) * inv_twice_sps;
+
+        const size_t index = fsize - i - 1;
+        d_taps_lower[index] = {
+            .re = cosf(-2 * PI * (1 + ro) * k),
+            .im = -sinf(-2 * PI * (1 + ro) * k)};
+        d_taps_upper[index] = {
+            .re = d_taps_lower[index].re,
+            .im = -d_taps_lower[index].im};
+    }
+    // std::reverse(d_taps_lower.begin(), d_taps_lower.end());
+    // std::reverse(d_taps_upper.begin(), d_taps_upper.end());
+}
+
+
+
+#define MAX_FILTER_SIZE 100
+comp_t up_buffer[MAX_FILTER_SIZE*2];
+int up_idx;
+comp_t up_filter(comp_t input)
+{
+    up_buffer[up_idx] = input;
+    up_buffer[up_idx + d_taps_upper.size()] = input;
+
+    comp_t sum = {0.0f, 0.0f};
+    size_t buf_idx = up_idx;
+    for (size_t i = 0; i < d_taps_upper.size(); ++i) {
+        sum.re += up_buffer[buf_idx].re * d_taps_upper[i].re - up_buffer[buf_idx].im * d_taps_upper[i].im;
+        sum.im += up_buffer[buf_idx].re * d_taps_upper[i].im + up_buffer[buf_idx].im * d_taps_upper[i].re;
+        buf_idx = (buf_idx == 0) ? d_taps_upper.size() - 1 : buf_idx - 1; // 循环缓冲
+    }
+
+    up_idx++;
+    if (up_idx >= d_taps_upper.size())
+        up_idx = 0;
+
+    return sum;
+    
+}
+
+comp_t lo_buffer[MAX_FILTER_SIZE*2];
+int lo_idx;
+comp_t lo_filter(comp_t input)
+{
+    lo_buffer[lo_idx] = input;
+    lo_buffer[lo_idx + d_taps_lower.size()] = input;
+
+    comp_t sum = {0.0f, 0.0f};
+    size_t buf_idx = lo_idx;
+    for (size_t i = 0; i < d_taps_lower.size(); ++i) {
+        sum.re += lo_buffer[buf_idx].re * d_taps_lower[i].re - lo_buffer[buf_idx].im * d_taps_lower[i].im;
+        sum.im += lo_buffer[buf_idx].re * d_taps_lower[i].im + lo_buffer[buf_idx].im * d_taps_lower[i].re;
+        buf_idx = (buf_idx == 0) ? d_taps_lower.size() - 1 : buf_idx - 1; // 循环缓冲
+    }
+
+    lo_idx++;
+    if (lo_idx >= d_taps_lower.size())
+        lo_idx = 0;
+
+    return sum;
+    
+}
+
+void fll_work(ComplexBlock &in, ComplexBlock &out)
+{
+    out.frames = in.frames;
+    for (int i = 0; i < in.frames; i++)
+    {
+        comp_t nco_out = {
+            .re = cosf(fll_phase),
+            .im = -sinf(fll_phase)};
+
+        out.data[i] = multiply_cc(in.data[i], nco_out);
+
+
+        comp_t o_u = up_filter(out.data[i]);
+        comp_t o_l = lo_filter(out.data[i]);
+        float fll_error = (o_l.im * o_l.im + o_l.re * o_l.re) - (o_u.im * o_u.im + o_u.re * o_u.re);
+
+        fll_freq = fll_freq + fll_beta * fll_error;
+        fll_phase = fll_phase + fll_freq + fll_alpha * fll_error;
+
+        while (fll_phase > (2 * PI))
+            fll_phase -= 2 * PI;
+        while (fll_phase < (-2 * PI))
+            fll_phase += 2 * PI;
+
+        if (fll_freq > fll_max_freq)
+            fll_freq = fll_max_freq;
+        else if (fll_freq < fll_min_freq)
+            fll_freq = fll_min_freq;
+    }
+}
+
 /* --------------symbol sync----------- */
 typedef struct
 {
@@ -871,17 +1042,21 @@ void processSignal(AudioBlock &blk)
     struct U8Block ub1, ub2;
     struct U8Block ub3, ub4;
 
+    // draw_wav(blk);
+    // static int cnt;
+    // print_log("%d\n", cnt++);
 
     agc(blk, lfblk);
     fft(lfblk);
     ddc(lfblk, cb1);
     fir_lpf(cb1, cb2);
-    gardner_process_block(cb2, cb1);
-    multiply_const(cb1, 1.9);
-    costas_loop(cb1, cb2);
-    draw_con(cb2);
-    zmq_tran_c(cb2);
-    complex2real(cb2, fb1);
+    fll_work(cb2, cb1);
+    gardner_process_block(cb1, cb2);
+    multiply_const(cb2, 1.9);
+    costas_loop(cb2, cb1);
+    draw_con(cb1);
+    zmq_tran_c(cb1);
+    complex2real(cb1, fb1);
     delay_1(fb1, fb2);
     stream_fix_out(fb1, fb3, vf1, FRAMES_PER_BLOCK);
     stream_fix_out(fb2, fb4, vf2, FRAMES_PER_BLOCK);
@@ -1073,52 +1248,110 @@ void zmq_tran_tm(unsigned char *data, int len)
 
 /***********************socket tcp*************************/
 
+#ifndef _WIN32
+
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#endif
 #include <vector>
 
+#ifdef _WIN32
+static SOCKET server_fd = INVALID_SOCKET;
+#else
 static int server_fd = -1;
-static std::vector<int> clients;
+#endif
+
+static std::vector<
+#ifdef _WIN32
+    SOCKET
+#else
+    int
+#endif
+> clients;
+
 static std::mutex clients_mutex;
 
 void socket_tcp_init()
 {
-    server_fd = socket(AF_INET, SOCK_STREAM, 0);
+#ifdef _WIN32
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+    {
+        print_log ("WSAStartup failed\n");
+        exit(1);
+    }
+#endif
+
+    server_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+#ifdef _WIN32
+    if (server_fd == INVALID_SOCKET)
+#else
+    if (server_fd < 0)
+#endif
+    {
+        perror("socket");
+        exit(1);
+    }
 
     int opt = 1;
     setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR,
-               &opt, sizeof(opt));
+               (char*)&opt, sizeof(opt));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;   // 0.0.0.0
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
     addr.sin_port = htons(PIC_PORT);
 
     if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0)
     {
+#ifdef _WIN32
+        print_log ("bind failed: %d\n", WSAGetLastError());
+        closesocket(server_fd);
+        WSACleanup();
+#else
         perror("bind");
         close(server_fd);
+#endif
         exit(1);
     }
-    if(listen(server_fd, 10) < 0)
+
+    if (listen(server_fd, 10) < 0)
     {
+#ifdef _WIN32
+        print_log ("listen failed: %d\n", WSAGetLastError());
+        closesocket(server_fd);
+        WSACleanup();
+#else
         perror("listen");
         close(server_fd);
+#endif
         exit(1);
     }
 
+    print_log ("TCP server listening on port %d \n", PIC_PORT);
 }
 
-void socket_tcp_tran(unsigned char * data, int len)
+
+void socket_tcp_tran(unsigned char* data, int len)
 {
     std::lock_guard<std::mutex> lock(clients_mutex);
 
-    for (auto it = clients.begin(); it != clients.end(); ) {
-        if (send(*it, data, len, 0) <= 0) {
-            close(*it);
+    for (auto it = clients.begin(); it != clients.end(); )
+    {
+#ifdef _WIN32
+        int ret = send(*it, (const char*)data, len, 0);
+        if (ret == SOCKET_ERROR)
+#else
+        int ret = send(*it, data, len, 0);
+        if (ret <= 0)
+#endif
+        {
+            closesocket(*it);
             it = clients.erase(it);
-        } else {
+        }
+        else
+        {
             ++it;
         }
     }
@@ -1126,15 +1359,33 @@ void socket_tcp_tran(unsigned char * data, int len)
 
 void socket_tcp_close()
 {
-    close(server_fd);
+#ifdef _WIN32
+    if (server_fd != INVALID_SOCKET)
+    {
+        closesocket(server_fd);
+        WSACleanup();
+    }
+#else
+    if (server_fd >= 0)
+    {
+        close(server_fd);
+    }
+#endif
 }
+
 
 void socket_tcp_main()
 {
     while (running.load())
     {
+#ifdef _WIN32
+        SOCKET cfd = accept(server_fd, nullptr, nullptr);
+        if (cfd != INVALID_SOCKET)
+#else
         int cfd = accept(server_fd, nullptr, nullptr);
-        if (cfd >= 0) {
+        if (cfd >= 0) 
+#endif
+        {
             std::lock_guard<std::mutex> lock(clients_mutex);
             clients.push_back(cfd);
         }
@@ -1145,6 +1396,76 @@ void socket_tcp_main()
 /**********************************************************/
 
 // 录音线程
+
+#ifdef _WIN32
+
+
+
+void captureThread()
+{
+    HWAVEIN hWaveIn = nullptr;
+
+    WAVEFORMATEX wfx = {};
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = CHANNELS;
+    wfx.nSamplesPerSec = RATE;
+    wfx.wBitsPerSample = 16;
+    wfx.nBlockAlign = CHANNELS * 2;
+    wfx.nAvgBytesPerSec = RATE * wfx.nBlockAlign;
+
+    // 先打开设备，再准备缓冲
+    MMRESULT mmr = waveInOpen(&hWaveIn, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL);
+    if (mmr != MMSYSERR_NOERROR)
+    {
+        print_log("waveInOpen failed: %u\n", (unsigned)mmr);
+        return;
+    }
+
+    constexpr int NUM_BUFFERS = 4;
+    AudioBlock blocks[NUM_BUFFERS];
+    WAVEHDR headers[NUM_BUFFERS] = {};
+
+    for (int i = 0; i < NUM_BUFFERS; ++i) {
+        headers[i].lpData = (LPSTR)blocks[i].data;
+        headers[i].dwBufferLength = FRAMES_PER_BLOCK * wfx.nBlockAlign;
+        headers[i].dwFlags = 0;
+        headers[i].dwLoops = 0;
+        waveInPrepareHeader(hWaveIn, &headers[i], sizeof(WAVEHDR));
+        waveInAddBuffer(hWaveIn, &headers[i], sizeof(WAVEHDR));
+    }
+
+    waveInStart(hWaveIn);
+
+    while (running.load())
+    {
+        for (int i = 0; i < NUM_BUFFERS; ++i)
+        {
+            if (headers[i].dwFlags & WHDR_DONE)
+            {
+                // 使用设备报告的字节数换算帧数，异常时回退为固定块大小
+                int frames = (int)(headers[i].dwBytesRecorded / wfx.nBlockAlign);
+                if (frames <= 0 || frames > FRAMES_PER_BLOCK)
+                    frames = FRAMES_PER_BLOCK;
+
+                blocks[i].frames = frames;
+                recordBuffer.push(blocks[i]);
+
+                // 清除完成标记并重新投递缓冲
+                headers[i].dwFlags &= ~WHDR_DONE;
+                waveInAddBuffer(hWaveIn, &headers[i], sizeof(WAVEHDR));
+            }
+        }
+        Sleep(1); // 可优化为事件或回调，减少CPU占用
+    }
+
+    waveInStop(hWaveIn);
+    waveInReset(hWaveIn);
+    for (int i = 0; i < NUM_BUFFERS; ++i)
+        waveInUnprepareHeader(hWaveIn, &headers[i], sizeof(WAVEHDR));
+    waveInClose(hWaveIn);
+}
+
+#else
 void captureThread()
 {
     snd_pcm_t *capture_handle;
@@ -1194,6 +1515,7 @@ void captureThread()
 
     snd_pcm_close(capture_handle);
 }
+#endif
 
 void u16cpy(void *dst, void *rec)
 {
@@ -1239,7 +1561,7 @@ int main()
     tZMQ.detach();
 #else
     std::thread tCapture(captureThread);
-    captureThread.detach();
+    tCapture.detach();
 #endif
 
     std::thread tProcess(processThread);
