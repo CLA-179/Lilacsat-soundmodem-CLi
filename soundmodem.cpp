@@ -34,7 +34,7 @@
 #endif
 
 #define ZMQ_SOURCE 0
-#define ZMQ_IF_OUT 1
+#define ZMQ_IF_OUT 0
 
 
 #define PCM_DEVICE "pulse_monitor"
