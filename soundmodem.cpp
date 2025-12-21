@@ -34,7 +34,7 @@
 #endif
 
 #define ZMQ_SOURCE 0
-#define ZMQ_IF_OUT 0
+#define ZMQ_IF_OUT 1
 
 
 //#define PCM_DEVICE "pulse_monitor"
@@ -385,6 +385,10 @@ void fft(struct LFloatBlock &bk)
 
 /* --------------- agc ------------------ */
 
+#define AGC_WINDOW 512
+float agc_buffer[AGC_WINDOW];
+int agc_index = 0;
+
 void agc(struct AudioBlock &bk, struct LFloatBlock &out)
 {
     static double gain = 1;
@@ -394,18 +398,16 @@ void agc(struct AudioBlock &bk, struct LFloatBlock &out)
 
     for (int i = 0; i < bk.frames; i++)
     {
-        out.data[i] = (double)bk.data[i] / 32768.0;
-        max = max > fabs(out.data[i]) ? max : fabs(out.data[i]);
+        agc_buffer[agc_index] = (double)bk.data[i] / 32768.0;
+        agc_index = (agc_index + 1) % AGC_WINDOW;
+        for (int j = 0; j < AGC_WINDOW; j++)
+        {
+            max = max > fabs(agc_buffer[j]) ? max : fabs(agc_buffer[j]);
+        }
+        gain = 1.0 / max ;
+        out.data[i] = agc_buffer[agc_index] * gain;
     }  
     out.frames = bk.frames;
-    gain = 1 / max ;
-    // gain = 1 / max * 0.5 + gain * 0.5;
-
-    for (int i = 0; i < bk.frames; i++)
-    {
-        out.data[i] *= gain;
-    }
-
 }
 
 /* ----------------ddc----------------- */
