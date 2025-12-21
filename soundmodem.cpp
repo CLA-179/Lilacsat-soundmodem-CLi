@@ -382,6 +382,16 @@ void fft(struct LFloatBlock &bk)
     fftw_free(out);
 }
 
+/* ----------------u16 to lf-------------------- */
+
+void u16_to_lf(struct AudioBlock &in, struct LFloatBlock &out)
+{
+    for (int i = 0; i < in.frames; i++)
+    {
+        out.data[i] = (double)in.data[i] / 32768.0;
+    }
+    out.frames = in.frames;
+}
 
 /* --------------- agc ------------------ */
 
@@ -406,6 +416,41 @@ void agc(struct AudioBlock &bk, struct LFloatBlock &out)
         }
         gain = 1.0 / max ;
         out.data[i] = agc_buffer[agc_index] * gain;
+    }  
+    out.frames = bk.frames;
+}
+
+inline static float envelope(comp_t x)
+{
+    float r_abs = std::fabs(x.re);
+    float i_abs = std::fabs(x.im);
+
+    if (r_abs > i_abs)
+        return r_abs + 0.4 * i_abs;
+    else
+        return i_abs + 0.4 * r_abs;
+}
+
+comp_t agc_buffer_c[AGC_WINDOW];
+int agc_index_c = 0;
+
+void agc(struct ComplexBlock &bk, struct ComplexBlock &out)
+{
+    static float gain = 1;
+    const float step = 0.01;
+
+    float max = 0.0000001;
+
+    for (int i = 0; i < bk.frames; i++)
+    {
+        agc_buffer_c[agc_index_c] = bk.data[i];
+        agc_index_c = (agc_index_c + 1) % AGC_WINDOW;
+        for (int j = 0; j < AGC_WINDOW; j++)
+        {
+            max = max > envelope(agc_buffer_c[j]) ? max : envelope(agc_buffer_c[j]);
+        }
+        gain = 1.0 / max ;
+        out.data[i] = {agc_buffer_c[agc_index_c].re * gain, agc_buffer_c[agc_index_c].im * gain};
     }  
     out.frames = bk.frames;
 }
@@ -473,14 +518,32 @@ void draw_con(struct ComplexBlock &in)
 
 /* -----------------LPF----------------- */
 
-double taps_12k_48k[] = {-1.5614697728945395e-18,-0.0018878784030675888,2.2449135885484886e-18,0.00386247830465436,-4.191196777991858e-18,-0.008242466486990452,\
-                        7.104016524965676e-18,0.015947114676237106,-1.0539921303080265e-17,-0.028676558285951614,1.3975825254014242e-17,0.05071856454014778,\
-                        -1.6888644173807447e-17,-0.09801590442657471,1.8834927363250817e-17,0.3159417510032654,0.5007057785987854,0.3159417510032654,1.8834927363250817e-17,\
-                        -0.09801590442657471,-1.6888644173807447e-17,0.05071856454014778,1.3975825254014242e-17,-0.028676558285951614,-1.0539921303080265e-17,\
-                        0.015947114676237106,7.104016524965676e-18,-0.008242466486990452,-4.191196777991858e-18,0.00386247830465436,2.2449135885484886e-18,\
-                        -0.0018878784030675888,-1.5614697728945395e-18};
+// double taps_12k_48k[] = {-1.5614697728945395e-18,-0.0018878784030675888,2.2449135885484886e-18,0.00386247830465436,-4.191196777991858e-18,-0.008242466486990452,\
+//                         7.104016524965676e-18,0.015947114676237106,-1.0539921303080265e-17,-0.028676558285951614,1.3975825254014242e-17,0.05071856454014778,\
+//                         -1.6888644173807447e-17,-0.09801590442657471,1.8834927363250817e-17,0.3159417510032654,0.5007057785987854,0.3159417510032654,1.8834927363250817e-17,\
+//                         -0.09801590442657471,-1.6888644173807447e-17,0.05071856454014778,1.3975825254014242e-17,-0.028676558285951614,-1.0539921303080265e-17,\
+//                         0.015947114676237106,7.104016524965676e-18,-0.008242466486990452,-4.191196777991858e-18,0.00386247830465436,2.2449135885484886e-18,\
+//                         -0.0018878784030675888,-1.5614697728945395e-18};
 
-#define LPF_NTAPS (sizeof(taps_12k_48k) / sizeof(double))
+double taps_12k_48k[] = {
+    0.001211201073601842, -1.657482384352371e-18, -0.0016806741477921605, 2.4443201576602687e-18, 0.0029910728335380554, -3.94808095133701e-18,
+    -0.005366719327867031, 6.035150281036905e-18, 0.009096591733396053, -8.520081077665618e-18, -0.014614389277994633, 1.1182078983398044e-17, 
+    0.022692443802952766, -1.3784610874894034e-17, -0.03497342765331268, 1.609643344883071e-17, 0.05577968806028366, -1.791212798060911e-17, 
+    -0.10115223377943039, 1.907036281791811e-17, 0.3163067400455475, 0.4994193911552429, 0.3163067400455475, 1.907036281791811e-17, -0.10115223377943039, 
+    -1.791212798060911e-17, 0.05577968806028366, 1.609643344883071e-17, -0.03497342765331268, -1.3784610874894034e-17, 0.022692443802952766, 1.1182078983398044e-17, 
+    -0.014614389277994633, -8.520081077665618e-18, 0.009096591733396053, 6.035150281036905e-18, -0.005366719327867031, -3.94808095133701e-18, 0.0029910728335380554, 
+    2.4443201576602687e-18, -0.0016806741477921605, -1.657482384352371e-18, 0.001211201073601842};
+
+double taps_10k_48k[] = {
+    0.0008558771223761141,0.0011713290587067604,-0.0004347003123257309,-0.0022162303794175386,-0.0007736302795819938,0.003487595357000828,0.003792312229052186,
+    -0.0035177047830075026,-0.008780770935118198,7.095331955714482e-18,0.014107000082731247,0.00912476982921362,-0.016035277396440506,-0.024353675544261932,
+    0.009045750834047794,0.043783221393823624,0.014427214860916138,-0.0632917582988739,-0.07147771865129471,0.07780873030424118,0.30532506108283997,
+    0.4159052073955536,0.30532506108283997,0.07780873030424118,-0.07147771865129471,-0.0632917582988739,0.014427214860916138,0.043783221393823624,
+    0.009045750834047794,-0.024353675544261932,-0.016035277396440506,0.00912476982921362,0.014107000082731247,7.095331955714482e-18,-0.008780770935118198,
+    -0.0035177047830075026,0.003792312229052186,0.003487595357000828,-0.0007736302795819938,-0.0022162303794175386,-0.0004347003123257309,0.0011713290587067604,0.0008558771223761141
+};
+#define LPF_TAPS  taps_12k_48k
+#define LPF_NTAPS (sizeof(LPF_TAPS) / sizeof(double))
 
 void fir_lpf(const ComplexBlock &in, ComplexBlock &out)
 {
@@ -510,7 +573,7 @@ void fir_lpf(const ComplexBlock &in, ComplexBlock &out)
                 r = history[LPF_NTAPS - 1 + idx].re;
             }
 
-            double h = taps_12k_48k[k];
+            double h = LPF_TAPS[k];
 
             acc_re += r * h;
             acc_im += i * h;
@@ -569,13 +632,13 @@ void fll_init(float sps, float ro, int fsize, float bw)
     fll_max_freq = 2 * PI * (2.0f / sps);
     fll_min_freq = -2 * PI * (2.0f / sps);
 
-    // fll_damping = sqrtf(2.0f) / 2.0f;
-    // float denom = (1.0 + 2.0 * fll_damping * fll_loop_bw + fll_loop_bw * fll_loop_bw);
-    // fll_alpha = (4 * fll_damping * fll_loop_bw) / denom;
-    // fll_beta = (4 * fll_loop_bw * fll_loop_bw) / denom;
+    fll_damping = sqrtf(2.0f) / 2.0f;
+    float denom = (1.0 + 2.0 * fll_damping * fll_loop_bw + fll_loop_bw * fll_loop_bw);
+    fll_alpha = (4 * fll_damping * fll_loop_bw) / denom;
+    fll_beta = (4 * fll_loop_bw * fll_loop_bw) / denom;
 
-    fll_alpha = 0;
-    fll_beta = 2 * PI * 4 * bw / sps;
+    // fll_alpha = 0;
+    // fll_beta = 2 * PI * 4 * bw / sps;
 
     int M = (int)rintf(fsize / sps);
     float power = 0.0f;
@@ -610,10 +673,10 @@ void fll_init(float sps, float ro, int fsize, float bw)
         const size_t index = fsize - i - 1;
         d_taps_lower[index] = {
             .re = tap * cosf(-2 * PI * (1 + ro) * k),
-            .im = tap * -sinf(-2 * PI * (1 + ro) * k)};
+            .im = tap * sinf(-2 * PI * (1 + ro) * k)};
         d_taps_upper[index] = {
-            .re = d_taps_lower[index].re,
-            .im = -d_taps_lower[index].im};
+            .re = tap * cosf(2 * PI * (1 + ro) * k),
+            .im = tap * sinf(2 * PI * (1 + ro) * k)};
     }
     // std::reverse(d_taps_lower.begin(), d_taps_lower.end());
     // std::reverse(d_taps_upper.begin(), d_taps_upper.end());
@@ -622,12 +685,12 @@ void fll_init(float sps, float ro, int fsize, float bw)
 
 
 #define MAX_FILTER_SIZE 100
-comp_t up_buffer[MAX_FILTER_SIZE*2];
+comp_t up_buffer[MAX_FILTER_SIZE];
 int up_idx;
 comp_t up_filter(comp_t input)
 {
     up_buffer[up_idx] = input;
-    up_buffer[up_idx + d_taps_upper.size()] = input;
+    // up_buffer[up_idx + d_taps_upper.size()] = input;
 
     comp_t sum = {0.0f, 0.0f};
     size_t buf_idx = up_idx;
@@ -645,12 +708,12 @@ comp_t up_filter(comp_t input)
     
 }
 
-comp_t lo_buffer[MAX_FILTER_SIZE*2];
-int lo_idx;
+comp_t lo_buffer[MAX_FILTER_SIZE];
+int lo_idx = 0;
 comp_t lo_filter(comp_t input)
 {
     lo_buffer[lo_idx] = input;
-    lo_buffer[lo_idx + d_taps_lower.size()] = input;
+    // lo_buffer[lo_idx + d_taps_lower.size()] = input;
 
     comp_t sum = {0.0f, 0.0f};
     size_t buf_idx = lo_idx;
@@ -675,7 +738,7 @@ void fll_work(ComplexBlock &in, ComplexBlock &out)
     {
         comp_t nco_out = {
             .re = cosf(fll_phase),
-            .im = -sinf(fll_phase)};
+            .im = sinf(fll_phase)};
 
         out.data[i] = multiply_cc(in.data[i], nco_out);
 
@@ -698,6 +761,8 @@ void fll_work(ComplexBlock &in, ComplexBlock &out)
             fll_freq = fll_max_freq;
         else if (fll_freq < fll_min_freq)
             fll_freq = fll_min_freq;
+
+        // print_log("%f, %f, %f\n", fll_freq, fll_phase, fll_error);
     }
 }
 
@@ -821,6 +886,16 @@ void multiply_const(ComplexBlock &in, double a)
     }
     
 }
+
+void multiply_const(LFloatBlock &in, double a)
+{
+    for (int i = 0; i < in.frames; i++)
+    {
+        in.data[i] *= a;
+    }
+    
+}
+
 
 inline comp_t multiply_cc(comp_t &a, comp_t &b)
 {
@@ -1034,6 +1109,7 @@ void fec_work(U8Block &in, Ccsds &cc)
 /*****************************************/
 
 void zmq_tran_c(struct ComplexBlock &);
+void zmq_tran_c2(struct ComplexBlock &);
 
 std::deque<float> vf1, vf2;
 v27 vi1, vi2;
@@ -1051,17 +1127,20 @@ void processSignal(AudioBlock &blk)
     // static int cnt;
     // print_log("%d\n", cnt++);
 
-    agc(blk, lfblk);
+    u16_to_lf(blk, lfblk);
     fft(lfblk);
     ddc(lfblk, cb1);
+    multiply_const(cb1, 10);
     fir_lpf(cb1, cb2);
-    fll_work(cb2, cb1);
-    multiply_const(cb1, 2);
-    gardner_process_block(cb1, cb2);
-    costas_loop(cb2, cb1);
-    draw_con(cb1);
-    zmq_tran_c(cb1);
-    complex2real(cb1, fb1);
+    agc(cb2, cb1);
+    // zmq_tran_c2(cb1);
+    fll_work(cb1, cb2);
+    // zmq_tran_c(cb2);
+    // multiply_const(cb2, 2);
+    gardner_process_block(cb2, cb1);
+    costas_loop(cb1, cb2);
+    draw_con(cb2);
+    complex2real(cb2, fb1);
     delay_1(fb1, fb2);
     stream_fix_out(fb1, fb3, vf1, FRAMES_PER_BLOCK);
     stream_fix_out(fb2, fb4, vf2, FRAMES_PER_BLOCK);
@@ -1117,6 +1196,8 @@ void *context;
 void *subscriber;
 void *ctx_t;
 void *sock_t;
+void *ctx_t2;
+void *sock_t2;
 float zmq_tbuf[FRAMES_PER_BLOCK * 2 * 2];
 
 void *ctx_tm;
@@ -1142,10 +1223,20 @@ int rc = 0;
     rc = zmq_setsockopt(subscriber, ZMQ_SUBSCRIBE, "", 0);
     assert(rc == 0);
 #endif
-#if (ZMQ_IF_OUT == 1)
+#if (ZMQ_IF_OUT >= 1)
     ctx_t = zmq_ctx_new();
     sock_t = zmq_socket(ctx_t, ZMQ_PUB);
     rc = zmq_bind(sock_t, "tcp://0.0.0.0:59001");
+    if (rc != 0) {
+        perror("zmq_bind");
+        print_log("zmq error: %s\n", zmq_strerror(errno));
+        exit(1);
+    }
+#endif
+#if (ZMQ_IF_OUT >= 2)
+    ctx_t2 = zmq_ctx_new();
+    sock_t2 = zmq_socket(ctx_t2, ZMQ_PUB);
+    rc = zmq_bind(sock_t2, "tcp://0.0.0.0:59002");
     if (rc != 0) {
         perror("zmq_bind");
         print_log("zmq error: %s\n", zmq_strerror(errno));
@@ -1169,9 +1260,13 @@ void zmq_close()
     zmq_close(subscriber);
     zmq_ctx_destroy(context);
 #endif
-#if (ZMQ_IF_OUT == 1)
+#if (ZMQ_IF_OUT >= 1)
     zmq_close(sock_t);
     zmq_ctx_term(ctx_t);
+#endif
+#if (ZMQ_IF_OUT >= 2)
+    zmq_close(sock_t2);
+    zmq_ctx_term(ctx_t2);
 #endif
     zmq_close(sock_tm);
     zmq_ctx_term(ctx_tm);
@@ -1214,7 +1309,7 @@ void zmq_main() {
 
 void zmq_tran_c(struct ComplexBlock &in)
 {
-#if (ZMQ_IF_OUT == 1)
+#if (ZMQ_IF_OUT >= 1)
     for (int k = 0; k < in.frames; k++) {
             zmq_tbuf[k * 2] = (float)in.data[k].re;
             zmq_tbuf[k * 2 + 1] = (float)in.data[k].im;
@@ -1224,6 +1319,24 @@ void zmq_tran_c(struct ComplexBlock &in)
 
         // 一次发送 N 个 complex
         zmq_send(sock_t,
+                 zmq_tbuf,
+                 in.frames * 2 * sizeof(float),
+                 0);
+#endif
+}
+
+void zmq_tran_c2(struct ComplexBlock &in)
+{
+#if (ZMQ_IF_OUT >= 2)
+    for (int k = 0; k < in.frames; k++) {
+            zmq_tbuf[k * 2] = (float)in.data[k].re;
+            zmq_tbuf[k * 2 + 1] = (float)in.data[k].im;
+            // zmq_tbuf[k++] = 0;
+            // zmq_tbuf[k++] = 0;
+        }
+
+        // 一次发送 N 个 complex
+        zmq_send(sock_t2,
                  zmq_tbuf,
                  in.frames * 2 * sizeof(float),
                  0);
