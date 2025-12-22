@@ -34,7 +34,7 @@
 #endif
 
 #define ZMQ_SOURCE 0
-#define ZMQ_IF_OUT 0
+#define ZMQ_IF_OUT 1
 
 
 //#define PCM_DEVICE "pulse_monitor"
@@ -542,7 +542,7 @@ double taps_10k_48k[] = {
     0.009045750834047794,-0.024353675544261932,-0.016035277396440506,0.00912476982921362,0.014107000082731247,7.095331955714482e-18,-0.008780770935118198,
     -0.0035177047830075026,0.003792312229052186,0.003487595357000828,-0.0007736302795819938,-0.0022162303794175386,-0.0004347003123257309,0.0011713290587067604,0.0008558771223761141
 };
-#define LPF_TAPS  taps_12k_48k
+#define LPF_TAPS  taps_10k_48k
 #define LPF_NTAPS (sizeof(LPF_TAPS) / sizeof(double))
 
 void fir_lpf(const ComplexBlock &in, ComplexBlock &out)
@@ -775,9 +775,16 @@ typedef struct
     float kp;
     float ki;
     float integ;
+    float leak;      // ← 新增：积分泄漏
 
-    comp_t y_z1;   // y[n-1]
-    comp_t y_z2;   // y[n-2]
+    comp_t y_z1;
+    comp_t y_z2;
+
+    float err_avg;
+    float err_var;
+
+    comp_t hist[4];   // 最近 4 个输入样本
+    int    hist_len;
 
 } gardner_ted_t;
 
@@ -790,9 +797,16 @@ void gardner_init(float sps)
     st.phase = 0.0f;
     st.freq  = 1.0f / sps;
 
-    st.kp = 5e-4f;
-    st.ki = 1e-6f;
+    st.kp = 2e-4f;
+    st.ki = 5e-6f;
+    st.leak = 1e-3f;
+
+    st.err_avg = 0.0f;
+    st.err_var = 0.0f;
+
+    st.hist_len = 0;
 }
+
 
 static inline comp_t farrow_interp(
     comp_t xm1,
@@ -822,6 +836,9 @@ int gardner_process_block(
 {
     int out_cnt = 0;
 
+    const float sps = 5.0f;
+    const float f0  = 1.0f / sps;
+
     for (int i = 0; i < in.frames; i++)
     {
         /* ---------- NCO ---------- */
@@ -829,51 +846,58 @@ int gardner_process_block(
         if (st.phase < 1.0f)
             continue;
 
+        float mu = st.phase - 1.0f;
         st.phase -= 1.0f;
-        float mu = st.phase;
 
-        /* ---------- Interpolation (MID only) ---------- */
-        comp_t y = farrow_interp(
+        /* ---------- 插值：Early / Mid / Late ---------- */
+        comp_t y_mid = farrow_interp(
             in.data[i-1], in.data[i],
             in.data[i+1], in.data[i+2],
             mu);
 
-        /* ---------- Gardner TED (symbol-spaced) ---------- */
+        comp_t y_early = farrow_interp(
+            in.data[i-1], in.data[i],
+            in.data[i+1], in.data[i+2],
+            mu - 0.5f);
+
+        comp_t y_late = farrow_interp(
+            in.data[i-1], in.data[i],
+            in.data[i+1], in.data[i+2],
+            mu + 0.5f);
+
+        /* ---------- 正统 Gardner TED ---------- */
         float err =
-            st.y_z1.re * (st.y_z2.re - y.re) +
-            st.y_z1.im * (st.y_z2.im - y.im);
+            (y_early.re - y_late.re) * y_mid.re +
+            (y_early.im - y_late.im) * y_mid.im;
 
-        float p =
-            st.y_z1.re * st.y_z1.re +
-            st.y_z1.im * st.y_z1.im + 1e-6f;
+        /* ---------- 泄漏积分器 ---------- */
+        st.integ = 0.999f * st.integ + st.ki * err;
 
-        err /= p;
+        /* ---------- 频率更新 ---------- */
+        float freq =
+            f0 +
+            st.integ +
+            st.kp * err;
 
-        /* ---------- Loop filter ---------- */
-        st.integ += st.ki * err;
+        float df = 0.01f * f0;   // ±1%
 
-        if (st.integ >  0.02f) st.integ =  0.02f;
-        if (st.integ < -0.02f) st.integ = -0.02f;
-
-        float freq = (1.0f / 5.0f) + st.integ + st.kp * err;
-
-        if (freq > 0.21f) freq = 0.21f;
-        if (freq < 0.19f) freq = 0.19f;
+        if (freq > f0 + df) freq = f0 + df;
+        if (freq < f0 - df) freq = f0 - df;
 
         st.freq = freq;
 
-        /* ---------- Shift & output ---------- */
+        /* ---------- 状态更新 ---------- */
         st.y_z2 = st.y_z1;
-        st.y_z1 = y;
+        st.y_z1 = y_mid;
 
-        out.data[out_cnt++] = y;
-
+        /* ---------- 输出符号中心 ---------- */
+        out.data[out_cnt++] = y_mid;
     }
 
     out.frames = out_cnt;
-    // print_log("%d\n", out_cnt);
     return out_cnt;
 }
+
 
 /* --------------multiply--------------- */
 
@@ -1133,12 +1157,12 @@ void processSignal(AudioBlock &blk)
     multiply_const(cb1, 10);
     fir_lpf(cb1, cb2);
     agc(cb2, cb1);
-    // zmq_tran_c2(cb1);
     fll_work(cb1, cb2);
-    // zmq_tran_c(cb2);
     // multiply_const(cb2, 2);
     gardner_process_block(cb2, cb1);
+    zmq_tran_c2(cb1);
     costas_loop(cb1, cb2);
+    zmq_tran_c(cb2);
     draw_con(cb2);
     complex2real(cb2, fb1);
     delay_1(fb1, fb2);
