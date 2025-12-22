@@ -783,8 +783,8 @@ typedef struct
     float err_avg;
     float err_var;
 
-    comp_t hist[4];   // 最近 4 个输入样本
-    int    hist_len;
+    comp_t hist[32];   
+    uint8_t hist_len;
 
 } gardner_ted_t;
 
@@ -830,6 +830,35 @@ static inline comp_t farrow_interp(
 
     return y;
 }
+
+// Gardner 需要在符号中心以及 ±T/2 处的采样值。
+// 为此我们维护更长的环形历史，并在任意相对索引 t_rel 处进行三次插值。
+#define GARDNER_HIST_LEN 32
+
+static inline comp_t hist_get_rel(int rel)
+{
+    // 最新样本位于写指针的前一位
+    int latest = (st.hist_len + GARDNER_HIST_LEN - 1) % GARDNER_HIST_LEN;
+    int pos = latest + rel;
+    // 处理负索引的环形取模
+    while (pos < 0) pos += GARDNER_HIST_LEN;
+    while (pos >= GARDNER_HIST_LEN) pos -= GARDNER_HIST_LEN;
+    return st.hist[pos];
+}
+
+static inline comp_t interp_at(float t_rel)
+{
+    // t_rel 为相对最新样本的浮点索引（过去为负）
+    int k = (int)floorf(t_rel);
+    float mu = t_rel - k; // 0 <= mu < 1
+
+    comp_t xm1 = hist_get_rel(k - 1);
+    comp_t x0  = hist_get_rel(k);
+    comp_t x1  = hist_get_rel(k + 1);
+    comp_t x2  = hist_get_rel(k + 2);
+
+    return farrow_interp(xm1, x0, x1, x2, mu);
+}
 int gardner_process_block(
     ComplexBlock &in,
     ComplexBlock &out)
@@ -838,32 +867,31 @@ int gardner_process_block(
 
     const float sps = 5.0f;
     const float f0  = 1.0f / sps;
+    const float half = 0.5f * sps;            // 半符号 = sps/2 样本
+    const int   D    = (int)ceilf(half);      // 延迟 D，确保 late 在历史内（sps=5 → D=3）
 
     for (int i = 0; i < in.frames; i++)
     {
+        /* ---------- 推入历史 ---------- */
+        st.hist[st.hist_len] = in.data[i];
+        st.hist_len = (st.hist_len + 1) % GARDNER_HIST_LEN;
+
         /* ---------- NCO ---------- */
         st.phase += st.freq;
         if (st.phase < 1.0f)
             continue;
 
-        float mu = st.phase - 1.0f;
+        float mu = st.phase - 1.0f;  // 本符号触发点距当前样本的超前量（样本）
         st.phase -= 1.0f;
 
-        /* ---------- 插值：Early / Mid / Late ---------- */
-        comp_t y_mid = farrow_interp(
-            in.data[i-1], in.data[i],
-            in.data[i+1], in.data[i+2],
-            mu);
+        // 以延迟 D 的符号中心为基准，避免使用“未来”样本
+        const float t_mid   = -D - mu;
+        const float t_early = t_mid - half;
+        const float t_late  = t_mid + half;
 
-        comp_t y_early = farrow_interp(
-            in.data[i-1], in.data[i],
-            in.data[i+1], in.data[i+2],
-            mu - 0.5f);
-
-        comp_t y_late = farrow_interp(
-            in.data[i-1], in.data[i],
-            in.data[i+1], in.data[i+2],
-            mu + 0.5f);
+        comp_t y_mid   = interp_at(t_mid);
+        comp_t y_early = interp_at(t_early);
+        comp_t y_late  = interp_at(t_late);
 
         /* ---------- 正统 Gardner TED ---------- */
         float err =
@@ -897,6 +925,7 @@ int gardner_process_block(
     out.frames = out_cnt;
     return out_cnt;
 }
+
 
 
 /* --------------multiply--------------- */
