@@ -33,7 +33,7 @@
 
 #endif
 
-#define ZMQ_SOURCE 0
+#define ZMQ_SOURCE 1
 #define ZMQ_IF_OUT 1
 
 
@@ -71,6 +71,12 @@
     {                    \
     }
 #endif
+
+struct config_t
+{
+    uint8_t source;
+    int udpport;
+} cfg;
 
 
 
@@ -157,9 +163,72 @@ struct RingBuffer
     }
 };
 
+// 环形缓冲结构
+struct CRingBuffer
+{
+    std::vector<ComplexBlock> buffer;
+    std::atomic<int> writeIndex{0};
+    std::atomic<int> readIndex{0};
+    std::atomic<unsigned long long> pushedBlocks{0};
+    std::atomic<unsigned long long> overwrittenBlocks{0};
+    std::atomic<unsigned long long> shortBlocks{0};
+    int size;
+
+    CRingBuffer(int n) : buffer(n), size(n) {}
+
+    // 获取一个可写块（永远成功，满了覆盖旧的）
+    ComplexBlock* acquireWriteBlock()
+    {
+        int w = writeIndex.load(std::memory_order_relaxed);
+        int next = (w + 1) % size;
+
+        if (next == readIndex.load(std::memory_order_acquire))
+        {
+            // 覆盖最老的
+            readIndex.store((readIndex + 1) % size,
+                            std::memory_order_release);
+            overwrittenBlocks.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        return &buffer[w];
+    }
+
+    // 提交写入
+    void commitWrite()
+    {
+        int w = writeIndex.load(std::memory_order_relaxed);
+        writeIndex.store((w + 1) % size,
+                         std::memory_order_release);
+        pushedBlocks.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    int fillLevel() const
+    {
+        int w = writeIndex.load(std::memory_order_acquire);
+        int r = readIndex.load(std::memory_order_acquire);
+        int diff = w - r;
+        if (diff < 0) diff += size;
+        return diff;
+    }
+
+    bool pop(ComplexBlock &blk)
+    {
+        int r = readIndex.load(std::memory_order_relaxed);
+        if (r == writeIndex.load(std::memory_order_acquire))
+            return false;
+
+        blk = buffer[r];
+        readIndex.store((r + 1) % size,
+                        std::memory_order_release);
+        return true;
+    }
+};
+
+
 
 RingBuffer recordBuffer(BUFFER_BLOCKS);
 RingBuffer playBuffer(BUFFER_BLOCKS);
+CRingBuffer udpBuffer(BUFFER_BLOCKS * 128);
 
 
 /*********************** gui *************/
@@ -482,13 +551,20 @@ int con_num_points = CON_POINTS < FRAMES_PER_BLOCK ? CON_POINTS : FRAMES_PER_BLO
 
 void draw_con(struct ComplexBlock &in)
 {
+    if (in.frames == 0)
+    {
+        return;
+    }
+    
 
     int h, w;
     getmaxyx(win_con, h, w);
     werase(win_con);
     box(win_con, 0, 0);
 
-    for (int i = 0; i < CON_POINTS; i++)
+    int num = con_num_points <= in.frames ? con_num_points : in.frames;
+
+    for (int i = 0; i < num; i++)
     {
         int x, y;
 
@@ -870,6 +946,12 @@ int gardner_process_block(
     const float half = 0.5f * sps;            // 半符号 = sps/2 样本
     const int   D    = (int)ceilf(half);      // 延迟 D，确保 late 在历史内（sps=5 → D=3）
 
+    if (in.frames == 0)
+    {
+        out.frames = 0;
+        return 0;
+    }
+    
     for (int i = 0; i < in.frames; i++)
     {
         /* ---------- 推入历史 ---------- */
@@ -1030,19 +1112,45 @@ void delay_1(FloatBlock &in, FloatBlock &out)
     static float history = 0;
 
     out.frames = in.frames;
+    if (in.frames <= 0)
+        return;
     out.data[0] = history;
 
     for (int i = 0; i < in.frames - 1; i++)
     {
         out.data[i + 1] = in.data[i];
     }
-    history = in.data[in.frames];
+    history = in.data[in.frames - 1];
 
 }
 
 /* ---------------stream control-------------- */
 
 void stream_fix_out(FloatBlock &in, FloatBlock &out, std::deque<float> &fifo, int onum)
+{
+    for (int i = 0; i < in.frames; i++)
+    {   
+        fifo.push_back(in.data[i]);
+    }
+
+    if (fifo.size() >= onum)
+    {
+        out.frames = onum;
+        for (int i = 0; i < onum; i++)
+        {
+            out.data[i] = fifo.front();
+            fifo.pop_front();
+        }
+        
+    }
+    else
+    {
+        out.frames = 0;
+    }
+    
+}
+
+void stream_fix_out(ComplexBlock &in, ComplexBlock &out, std::deque<comp_t> &fifo, int onum)
 {
     for (int i = 0; i < in.frames; i++)
     {   
@@ -1185,6 +1293,64 @@ void processSignal(AudioBlock &blk)
     ddc(lfblk, cb1);
     multiply_const(cb1, 10);
     fir_lpf(cb1, cb2);
+    agc(cb2, cb1);
+    fll_work(cb1, cb2);
+    // multiply_const(cb2, 2);
+    gardner_process_block(cb2, cb1);
+    zmq_tran_c2(cb1);
+    costas_loop(cb1, cb2);
+    zmq_tran_c(cb2);
+    draw_con(cb2);
+    complex2real(cb2, fb1);
+    delay_1(fb1, fb2);
+    stream_fix_out(fb1, fb3, vf1, FRAMES_PER_BLOCK);
+    stream_fix_out(fb2, fb4, vf2, FRAMES_PER_BLOCK);
+    viterbi(fb3, ub1, vi1);
+    viterbi(fb4, ub2, vi2);
+    unpack_8_bits(ub1, ub3);
+    unpack_8_bits(ub2, ub4);
+    fec_work(ub3, cc1);
+    fec_work(ub4, cc2);
+
+    // zmq_tran_tm(ub4.data, ub4.frames);
+
+    // print_log("%d\n",cb1.frames);
+
+
+
+
+    // static int refresh_cnt = 0;
+    // if (++refresh_cnt >= 1000 / 40 / 5)
+    // {
+    //     refresh_cnt = 0;
+    //     // draw_wav(fblk);
+    //     fft(fblk);
+    // }
+    
+
+}
+
+std::deque<comp_t> cf1;
+void processIQSignal(ComplexBlock &blk)
+{
+    struct LFloatBlock lfblk;
+    struct FloatBlock fb1, fb2;
+    struct ComplexBlock cb1, cb2;
+    struct FloatBlock fb3, fb4;
+    struct U8Block ub1, ub2;
+    struct U8Block ub3, ub4;
+
+    // draw_wav(blk);
+    // static int cnt;
+    // print_log("%d\n", cnt++);
+
+    // u16_to_lf(blk, lfblk);
+    // fft(lfblk);
+    // ddc(lfblk, cb1);
+    // multiply_const(cb1, 10);
+    stream_fix_out(blk, cb2, cf1, FRAMES_PER_BLOCK);
+    // multiply_const(blk, 10);
+    // fir_lpf(blk, cb2);
     agc(cb2, cb1);
     fll_work(cb1, cb2);
     // multiply_const(cb2, 2);
@@ -1689,6 +1855,132 @@ void captureThread()
 }
 #endif
 
+/*******************************udp skyroof************************************/
+
+void udp_main()
+{
+    
+#ifdef _WIN32
+    SOCKET sockfd;
+#else
+    int sockfd;
+#endif
+    struct sockaddr_in servaddr, cliaddr;
+
+    sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+#ifdef _WIN32
+    if (sockfd == INVALID_SOCKET)
+#else
+    if (sockfd < 0)
+#endif
+    {
+        perror("socket creation failed");
+        exit(EXIT_FAILURE);
+    }
+
+    memset(&servaddr, 0, sizeof(servaddr));
+    memset(&cliaddr, 0, sizeof(cliaddr));
+
+    servaddr.sin_family = AF_INET;
+    servaddr.sin_addr.s_addr = htonl(INADDR_ANY);
+    servaddr.sin_port = htons(cfg.udpport);
+
+    if (bind(sockfd, (const struct sockaddr *)&servaddr, sizeof(servaddr)) < 0)
+    {
+        perror("bind failed");
+    #ifdef _WIN32
+        closesocket(sockfd);
+    #else
+        close(sockfd);
+    #endif
+        exit(EXIT_FAILURE);
+    }
+
+    print_log("UDP server listening on port %d \n", cfg.udpport);
+
+    // 增大内核接收缓冲，减少系统级丢包（实际值可能被系统上限裁剪）
+    {
+        int rcvbuf = 64 * 1024 * 1024;
+        setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF,
+#ifdef _WIN32
+                   (const char *)&rcvbuf,
+#else
+                   (const void *)&rcvbuf,
+#endif
+                   sizeof(rcvbuf));
+
+        int actual = 0;
+        socklen_t optlen = sizeof(actual);
+        if (getsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, (char *)&actual, &optlen) == 0)
+        {
+            print_log("UDP SO_RCVBUF=%d bytes (~%.1f MB)\n", actual, actual / (1024.0 * 1024.0));
+        }
+    }
+
+    // 给recvfrom加超时，便于退出
+    {
+#ifdef _WIN32
+        DWORD timeout_ms = 200;
+        setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout_ms, sizeof(timeout_ms));
+#else
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 200 * 1000;
+        setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+    }
+
+    while (running.load())
+    {
+        ComplexBlock* blk = udpBuffer.acquireWriteBlock();
+
+        int n = recvfrom(sockfd,
+                        (char*)blk->data,
+                        sizeof(blk->data),
+                        0,
+                        nullptr,
+                        nullptr);
+
+        if (n > 0)
+        {
+            if ((n % (int)sizeof(comp_t)) != 0)
+            {
+                // 尾部不对齐，丢掉多余字节
+                n -= (n % (int)sizeof(comp_t));
+            }
+
+            int frames = n / (int)sizeof(comp_t);
+            if (frames > (int)(FRAMES_PER_BLOCK * CHANNELS))
+                frames = (int)(FRAMES_PER_BLOCK * CHANNELS);
+
+            blk->frames = frames;
+            if (frames != (int)(FRAMES_PER_BLOCK * CHANNELS))
+                udpBuffer.shortBlocks.fetch_add(1, std::memory_order_relaxed);
+
+            udpBuffer.commitWrite();
+        }
+        else
+        {
+#ifdef _WIN32
+            int e = WSAGetLastError();
+            if (e == WSAETIMEDOUT)
+                continue;
+#else
+            if (errno == EAGAIN || errno == EWOULDBLOCK)
+                continue;
+#endif
+        }
+    }
+
+#ifdef _WIN32
+    closesocket(sockfd);
+#else
+    close(sockfd);
+#endif
+}
+
+/***************************************************************************/
+
 void u16cpy(void *dst, void *rec)
 {
     uint8_t *_dst = (uint8_t *)dst;
@@ -1701,19 +1993,106 @@ void u16cpy(void *dst, void *rec)
 // 处理线程
 void processThread()
 {
+    using clock = std::chrono::steady_clock;
+    auto lastUdpStats = clock::now();
+
     while (running.load())
     {
-        AudioBlock blk;
-        AudioBlock blkr;
-        if (recordBuffer.pop(blk))
+        if (cfg.source == 2)
         {
-            processSignal(blk); // 信号处理
+            ComplexBlock blk;
+            if (udpBuffer.pop(blk))
+            {
+                processIQSignal(blk); // 信号处理
+
+                auto now = clock::now();
+                if (now - lastUdpStats >= std::chrono::seconds(5))
+                {
+                    lastUdpStats = now;
+                    unsigned long long pushed = udpBuffer.pushedBlocks.load(std::memory_order_relaxed);
+                    unsigned long long overwritten = udpBuffer.overwrittenBlocks.load(std::memory_order_relaxed);
+                    unsigned long long shortBlocks = udpBuffer.shortBlocks.load(std::memory_order_relaxed);
+                    float dropRate = (pushed == 0) ? 0.0f : (100.0f * (float)overwritten / (float)pushed);
+
+                    int fill = udpBuffer.fillLevel();
+                    int cap = udpBuffer.size - 1;
+                    print_log("UDP: fill=%d/%d, pushed=%llu, overwritten=%llu (%.2f%%), short=%llu\n",
+                              fill, cap, pushed, overwritten, dropRate, shortBlocks);
+                }
+            }
+            else
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
         else
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            AudioBlock blk;
+            AudioBlock blkr;
+            if (recordBuffer.pop(blk))
+            {
+                processSignal(blk); // 信号处理
+            }
+            else
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
     }
+}
+
+void default_config()
+{
+    cfg.source = 0;
+    cfg.udpport = 7355;
+}
+
+void read_config()
+{
+    FILE *fp = fopen("Config.txt", "r");
+    if (fp == nullptr)
+    {
+        print_log("Config.txt open error, use default config\n");
+        default_config();
+        return;
+    }
+
+    char line[256];
+    while (fgets(line, sizeof(line), fp))
+    {
+        if (line[0] == '\n')
+            continue;
+        if (line[0] == '#')
+        {
+            break;
+        }
+        
+
+        char key[128], value[128];
+        if (sscanf(line, "%127[^=]=%127s", key, value) == 2)
+        {
+            if (strcmp(key, "Source") == 0)
+            {
+                cfg.source = atoi(value);
+                print_log("Config: Source = %d\n", cfg.source);
+            }
+            else if (strcmp(key, "UDPport") == 0)
+            {
+                cfg.udpport = atoi(value);
+                print_log("Config: UDPPort = %d\n", cfg.udpport);
+            }
+            else
+            {
+                print_log("Unknown config key: %s\n", key);
+            }
+        }
+        else
+        {
+            print_log("Invalid config line: %s\n", line);
+        }
+    }
+
+
 }
 
 
@@ -1728,13 +2107,23 @@ int main()
     main_init();
     print_log("start running\n");
 
-#if (ZMQ_SOURCE == 1)
-    std::thread tZMQ(zmq_main);
-    tZMQ.detach();
-#else
-    std::thread tCapture(captureThread);
-    tCapture.detach();
-#endif
+    read_config();
+
+    if (cfg.source == 1)
+    {
+        std::thread tZMQ(zmq_main);
+        tZMQ.detach();
+    }
+    else if (cfg.source == 2)
+    {
+        std::thread tUDP(udp_main);
+        tUDP.detach();
+    }
+    else
+    {
+        std::thread tCapture(captureThread);
+        tCapture.detach();
+    }
 
     std::thread tProcess(processThread);
     std::thread tTCP(socket_tcp_main);
