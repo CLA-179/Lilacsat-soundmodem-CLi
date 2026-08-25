@@ -1244,6 +1244,28 @@ void fec_callback(unsigned char *buf, unsigned short len, int16_t byte_corr, voi
     print_log("\n**** %02d:%02d:%02d, byte_corr = %d\n", tblock_curr->tm_hour, tblock_curr->tm_min, tblock_curr->tm_sec, byte_corr);
     if (byte_corr != -1)
     {
+        // 将本帧数据拼成十六进制字符串（一次性拼好，避免逐字节刷新终端造成卡顿）
+        char hexbuf[1024] = {0};
+        int pos = 0;
+        for (int i = 0; i < len && pos < (int)sizeof(hexbuf) - 3; i++)
+        {
+            pos += snprintf(hexbuf + pos, sizeof(hexbuf) - pos, "%02X ", buf[i]);
+        }
+
+        // 1. 在终端窗口（ncurses日志窗格）中输出解码的十六进制数据包
+        print_log("Packet[%d bytes]: %s\n", len, hexbuf);
+
+        // 2. 将时间戳与十六进制数据写入日志文件保存
+        FILE *logfp = fopen("packet_log.txt", "a");
+        if (logfp)
+        {
+            fprintf(logfp, "%04d-%02d-%02d %02d:%02d:%02d UTC len=%d byte_corr=%d hex=%s\n",
+                    tblock_curr->tm_year + 1900, tblock_curr->tm_mon + 1, tblock_curr->tm_mday,
+                    tblock_curr->tm_hour, tblock_curr->tm_min, tblock_curr->tm_sec,
+                    len, byte_corr, hexbuf);
+            fclose(logfp);
+        }
+
         zmq_tran_tm(buf, len);
         socket_tcp_tran(buf, len);
     }
